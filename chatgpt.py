@@ -9,6 +9,7 @@ import secrets
 import hashlib
 import base64
 import argparse
+import logging
 from pathlib import Path
 from datetime import datetime, timedelta
 from dataclasses import dataclass
@@ -20,6 +21,8 @@ import urllib.error
 from curl_cffi import requests
 from curl_cffi.requests import Session
 
+logger = logging.getLogger(__name__)
+
 # 配置输出目录和请求UA
 OUT_DIR = Path(__file__).parent.resolve()
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -30,6 +33,12 @@ def rstr(n=10):
     return "".join(random.choices(string.ascii_lowercase + string.digits, k=n))
 
 def mreq(mt, pt, js=None, tk=None, proxies=None):
+    if not mt or not isinstance(mt, str):
+        logger.error("mreq called with invalid HTTP method: %r", mt)
+        return None
+    if not pt or not isinstance(pt, str):
+        logger.error("mreq called with invalid path: %r", pt)
+        return None
     hdrs = {
         "content-type": "application/json",
         "accept": "application/json",
@@ -38,19 +47,27 @@ def mreq(mt, pt, js=None, tk=None, proxies=None):
     }
     if tk: 
         hdrs["authorization"] = f"Bearer {tk}"
+    url = f"https://api.mail.tm{pt}"
     try:
         with Session(proxies=proxies) as s:
-            return s.request(mt, f"https://api.mail.tm{pt}", json=js, headers=hdrs, timeout=20)
-    except: 
+            resp = s.request(mt, url, json=js, headers=hdrs, timeout=20)
+            logger.debug("mail.tm %s %s -> %d", mt, pt, resp.status_code)
+            return resp
+    except Exception as exc:
+        logger.warning("mail.tm request failed: %s %s — %s", mt, url, exc)
         return None
 
 def getotp(tk, proxies=None):
-    for _ in range(60):
+    if not tk:
+        logger.error("getotp called without a mail token")
+        return None
+    for attempt in range(60):
         r = mreq("GET", "/messages", tk=tk, proxies=proxies)
         if r and r.status_code == 200:
             try: 
                 dat = r.json()
-            except: 
+            except (ValueError, TypeError) as exc:
+                logger.debug("Failed to parse messages JSON (attempt %d): %s", attempt + 1, exc)
                 time.sleep(8); continue
                 
             msgs = dat.get("hydra:member", []) if isinstance(dat, dict) else dat
@@ -63,11 +80,21 @@ def getotp(tk, proxies=None):
                 if "OpenAI" in sb or "ChatGPT" in sb or "code" in intro:
                     rb = mreq("GET", f"/messages/{m.get('id')}", tk=tk, proxies=proxies)
                     if rb and rb.status_code == 200:
-                        txt = rb.json().get("text", "")
-                        mt = re.search(r"(\d{6})", txt) or re.search(r"(\d{6})", sb)
-                        if mt: 
-                            return mt.group(1)
+                        try:
+                            txt = rb.json().get("text", "")
+                        except (ValueError, TypeError) as exc:
+                            logger.debug("Failed to parse message body JSON: %s", exc)
+                            continue
+                        otp_match = re.search(r"(\d{6})", txt) or re.search(r"(\d{6})", sb)
+                        if otp_match:
+                            logger.info("OTP code extracted on attempt %d", attempt + 1)
+                            return otp_match.group(1)
+        elif r:
+            logger.debug("Messages endpoint returned status %d (attempt %d)", r.status_code, attempt + 1)
+        else:
+            logger.debug("Messages request returned no response (attempt %d)", attempt + 1)
         time.sleep(8)
+    logger.warning("OTP extraction timed out after 60 polling attempts")
     return None
 
 def setup_mail_tm(proxies=None):
@@ -77,7 +104,8 @@ def setup_mail_tm(proxies=None):
     # 动态获取当前可用的邮箱域名
     domain_res = mreq("GET", "/domains", proxies=proxies)
     if not domain_res or domain_res.status_code != 200:
-        print("  [!] 无法获取可用邮箱域名")
+        logger.error("Failed to fetch mail.tm domains (status=%s)",
+                     domain_res.status_code if domain_res else "no response")
         return None, None, None
     
     try:
@@ -90,36 +118,47 @@ def setup_mail_tm(proxies=None):
             domains_data = []
 
         if not domains_data:
-            print("  [!] 域名列表为空")
+            logger.error("mail.tm domain list is empty")
             return None, None, None
             
         active_domain = domains_data[0].get("domain")
-    except Exception as e:
-        print(f"  [!] 解析域名失败: {e}")
+        if not active_domain:
+            logger.error("First domain entry has no 'domain' field: %r", domains_data[0])
+            return None, None, None
+    except (ValueError, TypeError, KeyError, IndexError) as exc:
+        logger.error("Failed to parse mail.tm domains response: %s", exc, exc_info=True)
         return None, None, None
 
     email = f"{rstr(10)}@{active_domain}"
-    openai_password = _gen_password()  # 为 OpenAI 账户生成高强度密码
+    openai_password = _gen_password()
     
     # 注册 mail.tm 邮箱
     r = mreq("POST", "/accounts", {"address": email, "password": mail_pw}, proxies=proxies)
-    if not r or r.status_code not in [200, 201]: 
-        print(f"  [!] 邮箱注册被拒: {r.text if r else '无响应'}")
+    if not r or r.status_code not in [200, 201]:
+        body = r.text if r else "no response"
+        logger.error("mail.tm account registration rejected (status=%s): %s",
+                     r.status_code if r else "N/A", body)
         return None, None, None
         
     # 获取 mail.tm 的 Token
     r = mreq("POST", "/token", {"address": email, "password": mail_pw}, proxies=proxies)
-    if not r or r.status_code != 200: 
-        print("  [!] 获取邮箱 Token 失败")
+    if not r or r.status_code != 200:
+        logger.error("Failed to obtain mail.tm token (status=%s)",
+                     r.status_code if r else "no response")
         return None, None, None
-        
-    mail_token = r.json().get("token")
+
+    try:
+        mail_token = r.json().get("token")
+    except (ValueError, TypeError) as exc:
+        logger.error("Failed to parse mail.tm token response: %s", exc)
+        return None, None, None
     if not mail_token:
+        logger.error("mail.tm token response missing 'token' field")
         return None, None, None
 
     # 定义提取验证码的闭包函数
     def fetch_code():
-        print("  [*] 正在等待验证码 (最多等待约8分钟)...")
+        logger.info("Waiting for OTP email (up to ~8 minutes)...")
         return getotp(mail_token, proxies=proxies)
         
     return email, openai_password, fetch_code
@@ -198,31 +237,45 @@ def _jwt_claims_no_verify(id_token: str) -> Dict[str, Any]:
     pad = "=" * ((4 - (len(payload_b64) % 4)) % 4)
     try:
         return json.loads(base64.urlsafe_b64decode((payload_b64 + pad).encode("ascii")).decode("utf-8"))
-    except: return {}
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.debug("Failed to decode JWT claims: %s", exc)
+        return {}
 
 def _decode_jwt_segment(seg: str) -> Dict[str, Any]:
     raw = (seg or "").strip()
     if not raw: return {}
     pad = "=" * ((4 - (len(raw) % 4)) % 4)
-    try: return json.loads(base64.urlsafe_b64decode((raw + pad).encode("ascii")).decode("utf-8"))
-    except: return {}
+    try:
+        return json.loads(base64.urlsafe_b64decode((raw + pad).encode("ascii")).decode("utf-8"))
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.debug("Failed to decode JWT segment: %s", exc)
+        return {}
 
 def _to_int(v: Any) -> int:
-    try: return int(v)
-    except: return 0
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
 
 def _post_form(url: str, data: Dict[str, str], timeout: int = 30) -> Dict[str, Any]:
+    if not url:
+        raise ValueError("_post_form called with empty URL")
     body = urllib.parse.urlencode(data).encode("utf-8")
     req = urllib.request.Request(
         url, data=body, method="POST",
-        headers={"Content-Type": "application/x-www-form-urlencoded","Accept": "application/json"},
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
     )
+    logger.debug("POST form -> %s", url)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
-            if resp.status != 200: raise RuntimeError(f"token exchange failed: {resp.status}")
+            if resp.status != 200:
+                logger.error("Token exchange returned status %d: %s", resp.status, raw[:500])
+                raise RuntimeError(f"token exchange failed: {resp.status}")
             return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:500] if exc.fp else ""
+        logger.error("Token exchange HTTP error %d: %s", exc.code, err_body)
         raise RuntimeError(f"token exchange failed: {exc.code}") from exc
 
 @dataclass(frozen=True)
@@ -247,10 +300,14 @@ def generate_oauth_url(*, redirect_uri: str = DEFAULT_REDIRECT_URI, scope: str =
 
 def fetch_sentinel_token(*, flow: str, did: str, proxies: Any = None) -> Optional[str]:
     """获取 OpenAI 最新的反爬 Token (Sentinel)"""
+    if not flow or not did:
+        logger.error("fetch_sentinel_token called with missing flow=%r or did=%r", flow, did)
+        return None
+    url = "https://sentinel.openai.com/backend-api/sentinel/req"
     try:
         body = json.dumps({"p": "", "id": did, "flow": flow})
         resp = requests.post(
-            "https://sentinel.openai.com/backend-api/sentinel/req",
+            url,
             headers={
                 "origin": "https://sentinel.openai.com",
                 "referer": "https://sentinel.openai.com/backend-api/sentinel/frame.html?sv=20260219f9f6",
@@ -259,9 +316,19 @@ def fetch_sentinel_token(*, flow: str, did: str, proxies: Any = None) -> Optiona
             },
             data=body, proxies=proxies, impersonate="chrome120", timeout=15,
         )
-        if resp.status_code != 200: return None
-        return resp.json().get("token")
-    except: return None
+        if resp.status_code != 200:
+            logger.warning("Sentinel token request failed (flow=%s, status=%d): %s",
+                          flow, resp.status_code, resp.text[:200])
+            return None
+        token = resp.json().get("token")
+        if token:
+            logger.debug("Sentinel token obtained for flow=%s", flow)
+        else:
+            logger.warning("Sentinel response missing 'token' field for flow=%s", flow)
+        return token
+    except Exception as exc:
+        logger.warning("Sentinel token request exception (flow=%s): %s", flow, exc)
+        return None
 
 def submit_callback_url(*, callback_url: str, expected_state: str, code_verifier: str, redirect_uri: str = DEFAULT_REDIRECT_URI) -> str:
     """提取重定向中的 Code 并换取最终的 Access / Refresh Token"""
@@ -300,154 +367,212 @@ def submit_callback_url(*, callback_url: str, expected_state: str, code_verifier
 # ========== 3. 核心注册与提取流程 ==========
 
 def run(proxy: Optional[str]) -> Optional[tuple[str, str, str]]:
+    if proxy and not isinstance(proxy, str):
+        logger.error("Invalid proxy value: %r", proxy)
+        return None
     proxies = {"http": proxy, "https": proxy} if proxy else None
     s = requests.Session(proxies=proxies, impersonate="chrome120")
     s.headers.update({"user-agent": UA})
 
-    print(f"[*] 初始化请求，准备获取临时邮箱...")
+    logger.info("Initializing — fetching temporary mailbox...")
     mail_data = setup_mail_tm(proxies)
     if not mail_data or not mail_data[0]:
-        print("[Error] 获取 mail.tm 邮箱失败")
+        logger.error("Failed to set up mail.tm mailbox")
         return None
         
     email, password, code_fetcher = mail_data
-    print(f"[*] 成功获取邮箱: {email}")
-    print(f"[*] 生成高强度密码: {password}")
+    logger.info("Mailbox acquired: %s", email)
+    logger.debug("Generated password: %s", password)
 
     oauth = generate_oauth_url()
     
     try:
-        # 第一步：进入 OAuth
+        # Step 1: Enter OAuth
+        logger.debug("Step 1: Requesting OAuth URL")
         resp = s.get(oauth.auth_url, timeout=15)
+        logger.debug("OAuth entry response: status=%d", resp.status_code)
         did = s.cookies.get("oai-did")
         if not did:
-            print("[Error] 未能获取到 OpenAI Device ID (oai-did)")
+            logger.error("Failed to obtain OpenAI Device ID (oai-did) from cookies")
             return None
+        logger.debug("Device ID obtained: %s", did)
 
-        # 第二步：获取 Sentinel Token (authorize_continue)
+        # Step 2: Fetch Sentinel Token (authorize_continue)
+        logger.debug("Step 2: Fetching sentinel token (authorize_continue)")
         sen_token = fetch_sentinel_token(flow="authorize_continue", did=did, proxies=proxies)
         sentinel = json.dumps({"p": "", "t": "", "c": sen_token, "id": did, "flow": "authorize_continue"}) if sen_token else None
 
-        # 第三步：获取 Sentinel SO Token (oauth_create_account)
+        # Step 3: Fetch Sentinel SO Token (oauth_create_account)
+        logger.debug("Step 3: Fetching sentinel SO token (oauth_create_account)")
         so_token = fetch_sentinel_token(flow="oauth_create_account", did=did, proxies=proxies)
 
-        # 第四步：提交邮箱授权
+        # Step 4: Submit email for authorization
+        logger.debug("Step 4: Submitting email for authorization")
         signup_headers = {"referer": "https://auth.openai.com/create-account", "accept": "application/json", "content-type": "application/json"}
         if sentinel: signup_headers["openai-sentinel-token"] = sentinel
         signup_resp = s.post("https://auth.openai.com/api/accounts/authorize/continue", headers=signup_headers, data=json.dumps({"username": {"value": email, "kind": "email"}, "screen_hint": "signup"}))
         if signup_resp.status_code != 200:
-            print(f"[Error] 提交邮箱失败: {signup_resp.status_code}")
+            logger.error("Email submission failed (status=%d): %s",
+                        signup_resp.status_code, signup_resp.text[:300])
             return None
 
-        # 第五步：设置密码
+        # Step 5: Set password
+        logger.debug("Step 5: Setting password")
         register_headers = {"referer": "https://auth.openai.com/create-account/password", "accept": "application/json", "content-type": "application/json"}
         if sentinel: register_headers["openai-sentinel-token"] = sentinel
         reg_resp = s.post("https://auth.openai.com/api/accounts/user/register", headers=register_headers, data=json.dumps({"password": password, "username": email}))
         if reg_resp.status_code != 200:
-            print(f"[Error] 设置密码失败: {reg_resp.status_code}")
+            logger.error("Password registration failed (status=%d): %s",
+                        reg_resp.status_code, reg_resp.text[:300])
             return None
 
-        # 第六步：触发并提取验证码
-        s.get("https://auth.openai.com/api/accounts/email-otp/send", headers=register_headers, timeout=15)
+        # Step 6: Trigger and extract OTP
+        logger.debug("Step 6: Sending OTP email")
+        otp_send_resp = s.get("https://auth.openai.com/api/accounts/email-otp/send", headers=register_headers, timeout=15)
+        logger.debug("OTP send response: status=%d", otp_send_resp.status_code)
         code = code_fetcher()
         if not code:
-            print("[Error] 验证码等待超时或提取失败")
+            logger.error("OTP extraction timed out or failed")
             return None
-        print(f"[*] 成功提取验证码: {code}")
+        logger.info("OTP code extracted: %s", code)
 
-        # 第七步：校验验证码
+        # Step 7: Validate OTP
+        logger.debug("Step 7: Validating OTP")
         validate_headers = {"referer": "https://auth.openai.com/email-verification", "accept": "application/json", "content-type": "application/json"}
         if sentinel: validate_headers["openai-sentinel-token"] = sentinel
         code_resp = s.post("https://auth.openai.com/api/accounts/email-otp/validate", headers=validate_headers, data=json.dumps({"code": code}))
         if code_resp.status_code != 200:
-            print(f"[Error] 验证码校验失败: {code_resp.status_code}")
+            logger.error("OTP validation failed (status=%d): %s",
+                        code_resp.status_code, code_resp.text[:300])
             return None
 
-        # 第八步：完成账号注册填写
+        # Step 8: Complete account profile
+        logger.debug("Step 8: Creating account profile")
         create_headers = {"referer": "https://auth.openai.com/about-you", "accept": "application/json", "content-type": "application/json"}
         if so_token: create_headers["openai-sentinel-so-token"] = so_token
         create_resp = s.post("https://auth.openai.com/api/accounts/create_account", headers=create_headers, data=json.dumps({"name": _random_name(), "birthdate": _random_birthdate()}))
         if create_resp.status_code != 200:
-            print(f"[Error] 账户信息填写失败: {create_resp.status_code}")
+            logger.error("Account profile creation failed (status=%d): %s",
+                        create_resp.status_code, create_resp.text[:300])
             return None
 
-        # 第九步：选择工作区 Workspace
+        # Step 9: Select workspace
+        logger.debug("Step 9: Selecting workspace")
         auth_cookie = s.cookies.get("oai-client-auth-session")
-        if not auth_cookie: return None
+        if not auth_cookie:
+            logger.error("Missing 'oai-client-auth-session' cookie after account creation")
+            return None
         auth_json = _decode_jwt_segment(auth_cookie.split(".")[0])
-        workspace_id = str((auth_json.get("workspaces") or [{}])[0].get("id") or "").strip()
+        workspaces = auth_json.get("workspaces") or []
+        if not workspaces:
+            logger.error("No workspaces found in auth cookie")
+            return None
+        workspace_id = str(workspaces[0].get("id") or "").strip()
+        if not workspace_id:
+            logger.error("Workspace ID is empty")
+            return None
         
         select_resp = s.post("https://auth.openai.com/api/accounts/workspace/select", headers={"referer": "https://auth.openai.com/sign-in-with-chatgpt/codex/consent", "content-type": "application/json"}, data=json.dumps({"workspace_id": workspace_id}))
-        if select_resp.status_code != 200: return None
+        if select_resp.status_code != 200:
+            logger.error("Workspace selection failed (status=%d): %s",
+                        select_resp.status_code, select_resp.text[:300])
+            return None
         
-        continue_url = str((select_resp.json() or {}).get("continue_url") or "").strip()
+        try:
+            continue_url = str((select_resp.json() or {}).get("continue_url") or "").strip()
+        except (ValueError, TypeError) as exc:
+            logger.error("Failed to parse workspace selection response: %s", exc)
+            return None
+        if not continue_url:
+            logger.error("Workspace selection response missing 'continue_url'")
+            return None
 
-        # 第十步：拦截重定向，提取终极 Token
+        # Step 10: Follow redirects to extract final token
+        logger.debug("Step 10: Following redirect chain to extract token")
         current_url = continue_url
-        for _ in range(6):
+        for hop in range(6):
             final_resp = s.get(current_url, allow_redirects=False, timeout=15)
             location = final_resp.headers.get("Location") or ""
+            logger.debug("Redirect hop %d: status=%d, location=%s",
+                        hop + 1, final_resp.status_code, location[:120])
             if final_resp.status_code not in [301, 302, 303, 307, 308] or not location:
                 break
             next_url = urllib.parse.urljoin(current_url, location)
             if "code=" in next_url and "state=" in next_url:
+                logger.debug("Callback URL found — exchanging code for tokens")
                 token_json = submit_callback_url(callback_url=next_url, code_verifier=oauth.code_verifier, redirect_uri=oauth.redirect_uri, expected_state=oauth.state)
                 return token_json, email, password
             current_url = next_url
 
-        print("[Error] 未能在重定向链中捕获到最终 Token")
+        logger.error("Failed to capture token in redirect chain")
         return None
 
-    except Exception as e:
-        print(f"[Error] 运行时异常: {e}")
+    except Exception as exc:
+        logger.error("Runtime exception during registration: %s", exc, exc_info=True)
         return None
 
 
 # ========== 4. 主程序轮询与保存 ==========
 
+def _configure_logging(verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description="OpenAI 完美融合自动化注册脚本 (By Gemini)")
     parser.add_argument("--proxy", default=None, help="代理地址，如 http://127.0.0.1:7890")
     parser.add_argument("--once", action="store_true", help="只运行一次")
+    parser.add_argument("--verbose", action="store_true", help="启用 DEBUG 级别日志")
     args = parser.parse_args()
 
+    _configure_logging(verbose=args.verbose)
+
     count = 0
-    print("========================================")
-    print("🚀 OpenAI 终极注册机 (带 Token 提取及 mail.tm) ")
-    print("========================================")
+    logger.info("========================================")
+    logger.info("OpenAI Auto-Register (with Token extraction & mail.tm)")
+    logger.info("========================================")
     
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     while True:
         count += 1
-        print(f"\n[{datetime.now().strftime('%H:%M:%S')}] >>> 开始第 {count} 次注册流程 <<<")
+        logger.info(">>> Starting registration attempt #%d <<<", count)
         run_result = run(args.proxy)
         
         if run_result:
             token_json, email, password = run_result
             fname_email = email.replace("@", "_")
 
-            # 保存机制 1：单独保存 Token JSON 文件
             tokens_dir = OUT_DIR / "tokens"
             tokens_dir.mkdir(parents=True, exist_ok=True)
             file_path = tokens_dir / f"token_{fname_email}_{int(time.time())}.json"
-            file_path.write_text(token_json, encoding="utf-8")
-            print(f"[🎉] 成功获取 Token！已保存至: {file_path}")
+            try:
+                file_path.write_text(token_json, encoding="utf-8")
+                logger.info("Token saved to: %s", file_path)
+            except OSError as exc:
+                logger.error("Failed to write token file %s: %s", file_path, exc)
 
-            # 保存机制 2：汇总账号密码信息
             acc_file = tokens_dir / "accounts.txt"
-            with open(acc_file, "a", encoding="utf-8") as f:
-                f.write(f"{email}----{password}\n")
-            print(f"[📝] 账号已追加至: {acc_file}")
+            try:
+                with open(acc_file, "a", encoding="utf-8") as f:
+                    f.write(f"{email}----{password}\n")
+                logger.info("Account appended to: %s", acc_file)
+            except OSError as exc:
+                logger.error("Failed to write accounts file %s: %s", acc_file, exc)
             
         else:
-            print("[-] 本次注册流程断开。")
+            logger.warning("Registration attempt #%d failed.", count)
 
         if args.once:
             break
             
         wait_time = random.randint(5, 15)
-        print(f"[*] 冷却 {wait_time} 秒...")
+        logger.info("Cooling down for %d seconds...", wait_time)
         time.sleep(wait_time)
 
 if __name__ == "__main__":
